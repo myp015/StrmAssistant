@@ -20,6 +20,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using static StrmAssistant.Common.CommonUtility;
@@ -849,70 +850,93 @@ namespace StrmAssistant.Common
             return path != null && string.Equals(Path.GetExtension(path), ".strm", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static MethodInfo _mountMethod;
-        private static bool _mountUsesReadOnlyMemory;
+        private sealed class MountInvoker
+        {
+            public MethodInfo Method { get; }
+            public bool UsesReadOnlyMemory { get; }
+
+            public MountInvoker(MethodInfo method, bool usesReadOnlyMemory)
+            {
+                Method = method;
+                UsesReadOnlyMemory = usesReadOnlyMemory;
+            }
+        }
+
+        private static readonly object _mountLock = new object();
+        private static volatile MountInvoker _mountInvoker;
 
         private Task<IMediaMount> InvokeMountAsync(string strmPath, CancellationToken cancellationToken)
         {
-            if (_mountMethod == null)
+            var invoker = _mountInvoker;
+            if (invoker == null)
             {
-                var type = _mediaMountManager.GetType();
-                var iface = typeof(IMediaMountManager);
-
-                // 优先匹配 (ReadOnlyMemory<char>, ReadOnlyMemory<char>, CancellationToken)
-                var memMethod = iface.GetMethod("Mount", new[]
+                lock (_mountLock)
                 {
-                    typeof(ReadOnlyMemory<char>), typeof(ReadOnlyMemory<char>), typeof(CancellationToken)
-                });
-
-                // 回退到 (string, string, CancellationToken)
-                var strMethod = iface.GetMethod("Mount", new[]
-                {
-                    typeof(string), typeof(string), typeof(CancellationToken)
-                });
-
-                // 通过接口映射检查实现类型实际提供了哪个重载
-                var map = type.GetInterfaceMap(iface);
-                MethodInfo Resolve(MethodInfo ifaceMethod)
-                {
-                    if (ifaceMethod == null) return null;
-                    for (var i = 0; i < map.InterfaceMethods.Length; i++)
+                    invoker = _mountInvoker;
+                    if (invoker == null)
                     {
-                        if (map.InterfaceMethods[i] == ifaceMethod)
+                        var type = _mediaMountManager.GetType();
+                        var iface = typeof(IMediaMountManager);
+
+                        // 优先匹配 (ReadOnlyMemory<char>, ReadOnlyMemory<char>, CancellationToken)
+                        var memMethod = iface.GetMethod("Mount", new[]
                         {
-                            return map.TargetMethods[i];
-                        }
-                    }
-                    return null;
-                }
+                            typeof(ReadOnlyMemory<char>), typeof(ReadOnlyMemory<char>), typeof(CancellationToken)
+                        });
 
-                var resolvedMem = Resolve(memMethod);
-                if (resolvedMem != null)
-                {
-                    _mountMethod = memMethod;
-                    _mountUsesReadOnlyMemory = true;
-                }
-                else
-                {
-                    var resolvedStr = Resolve(strMethod);
-                    if (resolvedStr != null)
-                    {
-                        _mountMethod = strMethod;
-                        _mountUsesReadOnlyMemory = false;
-                    }
-                    else
-                    {
-                        throw new MissingMethodException(
-                            $"IMediaMountManager.Mount overload not found on {type.FullName}");
+                        // 回退到 (string, string, CancellationToken)
+                        var strMethod = iface.GetMethod("Mount", new[]
+                        {
+                            typeof(string), typeof(string), typeof(CancellationToken)
+                        });
+
+                        // 通过接口映射检查实现类型实际提供了哪个重载
+                        var map = type.GetInterfaceMap(iface);
+                        MethodInfo Resolve(MethodInfo ifaceMethod)
+                        {
+                            if (ifaceMethod == null) return null;
+                            for (var i = 0; i < map.InterfaceMethods.Length; i++)
+                            {
+                                if (map.InterfaceMethods[i] == ifaceMethod)
+                                {
+                                    return map.TargetMethods[i];
+                                }
+                            }
+                            return null;
+                        }
+
+                        if (Resolve(memMethod) != null)
+                        {
+                            invoker = new MountInvoker(memMethod, true);
+                        }
+                        else if (Resolve(strMethod) != null)
+                        {
+                            invoker = new MountInvoker(strMethod, false);
+                        }
+                        else
+                        {
+                            throw new MissingMethodException(
+                                $"IMediaMountManager.Mount overload not found on {type.FullName}");
+                        }
+
+                        _mountInvoker = invoker;
                     }
                 }
             }
 
-            object[] args = _mountUsesReadOnlyMemory
+            object[] args = invoker.UsesReadOnlyMemory
                 ? new object[] { strmPath.AsMemory(), ReadOnlyMemory<char>.Empty, cancellationToken }
                 : new object[] { strmPath, null, cancellationToken };
 
-            return (Task<IMediaMount>)_mountMethod.Invoke(_mediaMountManager, args);
+            try
+            {
+                return (Task<IMediaMount>)invoker.Method.Invoke(_mediaMountManager, args);
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                throw;
+            }
         }
 
         public async Task<string> GetStrmMountPath(string strmPath)

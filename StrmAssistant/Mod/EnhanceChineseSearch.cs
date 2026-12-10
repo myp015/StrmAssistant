@@ -531,22 +531,24 @@ namespace StrmAssistant.Mod
                     Plugin.Instance.Logger.Info(
                         "EnhanceChineseSearch - Tokenizer exists but SHA-1 is not recognized. No action taken.");
 
-                    // ★ arm64 兼容：已存在文件的 SHA-1 不属于当前架构的预期列表。
-                    //   可能残留了其他架构的 libsimple.so（例如 x86 版被拷到 arm64 服务器），
+                    // ★ arm64 / 损坏文件兼容：已存在文件的 SHA-1 不属于当前架构的预期列表。
+                    //   可能是 0 字节损坏文件，或残留了其他架构的 libsimple.so（例如 x86 版被拷到 arm64 服务器），
                     //   直接导出当前架构的正确版本覆盖，避免加载失败。
                     if (File.Exists(_tokenizerPath))
                     {
+                        var fileLength = new FileInfo(_tokenizerPath).Length;
                         var existingFileArch = GetElfArch(_tokenizerPath);
                         var expectedArch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
                             ? "aarch64"
                             : RuntimeInformation.ProcessArchitecture == Architecture.X64
                                 ? "x86-64"
                                 : null;
-                        if (existingFileArch != null && expectedArch != null &&
-                            existingFileArch != expectedArch)
+
+                        if (fileLength == 0 ||
+                            (expectedArch != null && existingFileArch != expectedArch))
                         {
                             Plugin.Instance.Logger.Info(
-                                $"EnhanceChineseSearch - Existing tokenizer is {existingFileArch} but current arch is {expectedArch}. Overwriting with correct arch...");
+                                $"EnhanceChineseSearch - Existing tokenizer is invalid or mismatched (size={fileLength}, arch={existingFileArch ?? "unknown"}, expected={expectedArch ?? "any"}). Overwriting...");
                             ExportTokenizer(resourceName);
                         }
                     }
@@ -581,9 +583,32 @@ namespace StrmAssistant.Mod
         {
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
             {
-                using (var fileStream = new FileStream(_tokenizerPath, FileMode.Create, FileAccess.Write))
+                if (stream == null)
                 {
-                    stream.CopyTo(fileStream);
+                    throw new FileNotFoundException($"Embedded tokenizer resource not found: {resourceName}");
+                }
+
+                var tempPath = _tokenizerPath + ".tmp";
+                try
+                {
+                    using (var fileStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write))
+                    {
+                        stream.CopyTo(fileStream);
+                    }
+
+                    File.Move(tempPath, _tokenizerPath, true);
+                }
+                catch
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath)) File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                        // ignore cleanup errors
+                    }
+                    throw;
                 }
             }
 

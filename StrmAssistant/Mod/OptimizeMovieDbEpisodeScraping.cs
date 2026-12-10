@@ -11,6 +11,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using static StrmAssistant.Mod.PatchManager;
@@ -22,6 +23,8 @@ namespace StrmAssistant.Mod
         private static Assembly _movieDbAssembly;
         private static MethodInfo _episodeGetMetadata;
         private static MethodInfo _episodeGetImages;
+        private static readonly AsyncLocal<bool> _bypassMetadataPrefix = new AsyncLocal<bool>();
+        private static readonly AsyncLocal<bool> _bypassImagesPrefix = new AsyncLocal<bool>();
 
         public OptimizeMovieDbEpisodeScraping()
         {
@@ -43,12 +46,12 @@ namespace StrmAssistant.Mod
             if (_movieDbAssembly != null)
             {
                 var movieDbEpisodeProvider = _movieDbAssembly.GetType("MovieDb.MovieDbEpisodeProvider");
-                _episodeGetMetadata = movieDbEpisodeProvider.GetMethod("GetMetadata",
+                _episodeGetMetadata = movieDbEpisodeProvider?.GetMethod("GetMetadata",
                     BindingFlags.Public | BindingFlags.Instance, null,
                     new[] { typeof(RemoteMetadataFetchOptions<EpisodeInfo>), typeof(CancellationToken) }, null);
 
                 var movieDbEpisodeImageProvider = _movieDbAssembly.GetType("MovieDb.MovieDbEpisodeImageProvider");
-                _episodeGetImages = movieDbEpisodeImageProvider.GetMethod("GetImages",
+                _episodeGetImages = movieDbEpisodeImageProvider?.GetMethod("GetImages",
                     BindingFlags.Public | BindingFlags.Instance, null,
                     new[] { typeof(RemoteImageFetchOptions), typeof(CancellationToken) }, null);
             }
@@ -67,36 +70,63 @@ namespace StrmAssistant.Mod
         }
 
         [HarmonyPrefix]
-        private static bool EpisodeGetMetadataPrefix(RemoteMetadataFetchOptions<EpisodeInfo> options,
+        private static bool EpisodeGetMetadataPrefix(object __instance, RemoteMetadataFetchOptions<EpisodeInfo> options,
             CancellationToken cancellationToken, ref Task<MetadataResult<Episode>> __result)
         {
-            if (!Plugin.Instance.MetadataEnhanceStore.GetOptions().OptimizeMovieDbEpisodeScraping)
+            if (_bypassMetadataPrefix.Value ||
+                !Plugin.Instance.MetadataEnhanceStore.GetOptions().OptimizeMovieDbEpisodeScraping)
             {
                 return true;
             }
 
-            var outcome = Task.Run(() => GetEpisodeMetadataFromSeasonAsync(options, cancellationToken), cancellationToken)
-                .Result;
+            __result = EpisodeGetMetadataAsync(__instance, options, cancellationToken);
+            return false;
+        }
+
+        private static async Task<MetadataResult<Episode>> EpisodeGetMetadataAsync(object instance,
+            RemoteMetadataFetchOptions<EpisodeInfo> options, CancellationToken cancellationToken)
+        {
+            var outcome = await GetEpisodeMetadataFromSeasonAsync(options, cancellationToken).ConfigureAwait(false);
 
             if (outcome.Result != null)
             {
-                __result = Task.FromResult(outcome.Result);
-                return false;
+                return outcome.Result;
             }
 
             if (outcome.SuppressFallback)
             {
-                __result = Task.FromResult(new MetadataResult<Episode> { HasMetadata = false });
-                return false;
+                return new MetadataResult<Episode> { HasMetadata = false };
             }
 
-            return true;
+            Task<MetadataResult<Episode>> fallbackTask;
+            _bypassMetadataPrefix.Value = true;
+            try
+            {
+                fallbackTask = (Task<MetadataResult<Episode>>)_episodeGetMetadata.Invoke(
+                    instance, new object[] { options, cancellationToken });
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                throw;
+            }
+            finally
+            {
+                _bypassMetadataPrefix.Value = false;
+            }
+
+            return await fallbackTask.ConfigureAwait(false);
         }
 
         [HarmonyPrefix]
-        private static bool EpisodeGetImagesPrefix(RemoteImageFetchOptions options,
+        private static bool EpisodeGetImagesPrefix(object __instance, RemoteImageFetchOptions options,
             CancellationToken cancellationToken, ref Task<IEnumerable<RemoteImageInfo>> __result)
         {
+            if (_bypassImagesPrefix.Value)
+            {
+                return true;
+            }
+
             var enhanceOptions = Plugin.Instance.MetadataEnhanceStore.GetOptions();
 
             // 一键忽略所有集图片：直接短路，跳过按季和逐集请求
@@ -111,22 +141,43 @@ namespace StrmAssistant.Mod
                 return true;
             }
 
-            var outcome = Task.Run(() => GetEpisodeImagesFromSeasonAsync(options, cancellationToken), cancellationToken)
-                .Result;
+            __result = EpisodeGetImagesAsync(__instance, options, cancellationToken);
+            return false;
+        }
+
+        private static async Task<IEnumerable<RemoteImageInfo>> EpisodeGetImagesAsync(object instance,
+            RemoteImageFetchOptions options, CancellationToken cancellationToken)
+        {
+            var outcome = await GetEpisodeImagesFromSeasonAsync(options, cancellationToken).ConfigureAwait(false);
 
             if (outcome.Result != null)
             {
-                __result = Task.FromResult(outcome.Result);
-                return false;
+                return outcome.Result;
             }
 
             if (outcome.SuppressFallback)
             {
-                __result = Task.FromResult<IEnumerable<RemoteImageInfo>>(Array.Empty<RemoteImageInfo>());
-                return false;
+                return Array.Empty<RemoteImageInfo>();
             }
 
-            return true;
+            Task<IEnumerable<RemoteImageInfo>> fallbackTask;
+            _bypassImagesPrefix.Value = true;
+            try
+            {
+                fallbackTask = (Task<IEnumerable<RemoteImageInfo>>)_episodeGetImages.Invoke(
+                    instance, new object[] { options, cancellationToken });
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                throw;
+            }
+            finally
+            {
+                _bypassImagesPrefix.Value = false;
+            }
+
+            return await fallbackTask.ConfigureAwait(false);
         }
 
         private readonly struct PrefixOutcome<T> where T : class
@@ -182,18 +233,24 @@ namespace StrmAssistant.Mod
                 return PrefixOutcome<MetadataResult<Episode>>.Passthrough;
             }
 
+            var episodeItem = new Episode
+            {
+                IndexNumber = episodeResponse.episode_number,
+                ParentIndexNumber = seasonInfo.season_number,
+                Name = episodeResponse.name,
+                Overview = episodeResponse.overview
+            };
+
+            if (episodeResponse.air_date != default)
+            {
+                episodeItem.PremiereDate = episodeResponse.air_date;
+                episodeItem.ProductionYear = episodeResponse.air_date.Year;
+            }
+
             var result = new MetadataResult<Episode>
             {
                 HasMetadata = true,
-                Item = new Episode
-                {
-                    IndexNumber = episodeResponse.episode_number,
-                    ParentIndexNumber = seasonInfo.season_number,
-                    Name = episodeResponse.name,
-                    Overview = episodeResponse.overview,
-                    PremiereDate = episodeResponse.air_date,
-                    ProductionYear = episodeResponse.air_date.Year
-                }
+                Item = episodeItem
             };
 
             if (episodeResponse.id > 0)

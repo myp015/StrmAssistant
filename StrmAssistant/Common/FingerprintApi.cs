@@ -351,7 +351,8 @@ namespace StrmAssistant.Common
                 itemsFingerprintQuery.ParentIds = GetAllFavoriteSeasons().DefaultIfEmpty(-1).ToArray();
             else
             {
-                if (LibraryPathsInScope.Any()) itemsFingerprintQuery.PathStartsWithAny = LibraryPathsInScope.ToArray();
+                if (!LibraryPathsInScope.Any()) return new List<Episode>();
+                itemsFingerprintQuery.PathStartsWithAny = LibraryPathsInScope.ToArray();
                 var blackListSeasons = GetAllBlacklistSeasons();
                 if (blackListSeasons.Any()) itemsFingerprintQuery.ExcludeParentIds = blackListSeasons.ToArray();
             }
@@ -374,7 +375,8 @@ namespace StrmAssistant.Common
                 itemsFingerprintQuery.ParentIds = GetAllFavoriteSeasons().DefaultIfEmpty(-1).ToArray();
             else
             {
-                if (LibraryPathsInScope.Any()) itemsFingerprintQuery.PathStartsWithAny = LibraryPathsInScope.ToArray();
+                if (!LibraryPathsInScope.Any()) return new List<Episode>();
+                itemsFingerprintQuery.PathStartsWithAny = LibraryPathsInScope.ToArray();
                 var blackListSeasons = GetAllBlacklistSeasons();
                 if (blackListSeasons.Any()) itemsFingerprintQuery.ExcludeParentIds = blackListSeasons.ToArray();
             }

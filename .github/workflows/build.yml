@@ -63,4 +63,4 @@ jobs:
             Auto-build from commit ${{ github.sha }}
             Emby 4.9 / 4.10 compatible
           files: artifact/StrmAssistant.dll
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
